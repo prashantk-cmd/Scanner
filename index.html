@@ -141,6 +141,7 @@ input[type=search]{width:100%;padding:11px 12px;border-radius:9px;border:1px sol
       <p id="sheetInfo">Not connected. Entries stay on this phone only.</p>
       <input type="search" id="shUrl" placeholder="Web app link (…/exec)" autocomplete="off">
       <input type="search" id="shPin" placeholder="PIN" autocomplete="off" style="-webkit-text-security:disc">
+      <input type="search" id="shGate" placeholder="Name of this phone, e.g. Gate 1" autocomplete="off" maxlength="20">
       <div style="display:flex;gap:8px">
         <button class="btn ghost" id="btnShConnect" style="flex:1">Connect</button>
         <button class="btn ghost" id="btnShSend" style="flex:1">Send now</button>
@@ -10295,10 +10296,10 @@ function renderCounter(){
   ts.forEach(function(t){ var q = qty(t), e = Math.min(q, entered(t)); tot += q; inn += e; if (e >= q) full++; if (e === 0) none++; });
   $("cIn").textContent = inn; $("cTot").textContent = tot; $("cOut").textContent = tot - inn;
   $("cSub").textContent = ts.length ? ("Tickets: " + full + " fully arrived · " + none + " no one yet · " + (ts.length - full - none) + " partly arrived. Tap for list.") : "No ticket list loaded";
-  $("hTitle").textContent = state.list ? (state.list.venue || "Ticket Scanner") + " · " + fmtDate(state.list.date) : "Ticket Scanner";
+  $("hTitle").textContent = (state.list ? (state.list.venue || "Ticket Scanner") + " · " + fmtDate(state.list.date) : "Ticket Scanner") + (sheetOn() ? " · " + state.device : "");
   $("listInfo").textContent = state.list ? ("Loaded: " + fmtDate(state.list.date) + ", " + ts.length + " tickets, " + tot + " persons.") : "No list loaded.";
   $("btnSound").textContent = "Sound: " + (state.sound ? "on" : "off");
-  if (sheetOn() && ts.length) $("cSub").textContent += state.pending.length ? " · ☁ " + state.pending.length + " to send" : " · ☁ sent";
+  if (sheetOn() && ts.length) $("cSub").textContent += (state.sheetErr ? " · ⚠ OFFLINE: checking this phone only" : " · ☁ live, all gates") + (state.pending.length ? " · " + state.pending.length + " to send" : "");
   renderSheet();
 }
 
@@ -10329,12 +10330,31 @@ function setAsk(n){ askN = Math.max(1, Math.min(askMax, n)); $("rQty").textConte
 $("rMinus").onclick = function(){ setAsk(askN - 1); };
 $("rPlus").onclick = function(){ setAsk(askN + 1); };
 
-function admit(t, n, how){
-  var at = new Date().toISOString();
-  (state.entries[t.id] = state.entries[t.id] || []).push({ n: n, at: at, how: how });
-  state.pending.push({ uid: state.device + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), date: state.list.date, id: t.id, name: t.name, n: n, qty: qty(t), at: at, how: how, device: state.device });
+function mkEntry(t, n, how){
+  return { uid: state.device.replace(/\s+/g, "") + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), date: state.list.date, id: t.id, name: t.name, n: n, qty: qty(t), at: new Date().toISOString(), how: how, device: state.device };
+}
+function admit(t, n, how){ // offline / not connected: record on this phone, send later
+  var e = mkEntry(t, n, how);
+  (state.entries[t.id] = state.entries[t.id] || []).push({ n: n, at: e.at, how: how, uid: e.uid, gate: e.device });
+  if (sheetOn()) state.pending.push(e);
   persist(); renderCounter(); setTimeout(syncEntries, 50);
 }
+// Server list is the truth; add this phone's entries that have not reached the Sheet yet.
+function mergeServer(list){
+  if (!state.list) return;
+  var ent = {}, seen = {};
+  list.forEach(function(x){ seen[x.uid] = 1; (ent[x.id] = ent[x.id] || []).push({ n: x.n, at: x.at, how: x.how, uid: x.uid, gate: x.gate }); });
+  Object.keys(state.entries).forEach(function(id){ (state.entries[id] || []).forEach(function(x){ if (!x.uid || !seen[x.uid]) (ent[id] = ent[id] || []).push(x); }); });
+  state.entries = ent; state.live = new Date().toISOString(); state.sheetErr = ""; persist();
+}
+function withTimeout(pr, ms){ return Promise.race([pr, new Promise(function(_, rej){ setTimeout(function(){ rej(new Error("Google Sheet is too slow to answer.")); }, ms); })]); }
+function liveSync(){
+  if (!sheetOn() || !state.list || shBusy) return Promise.resolve();
+  return syncEntries().then(function(){ return withTimeout(api("sync", { date: state.list.date }), 10000); })
+    .then(function(j){ mergeServer(j.entries); }, function(e){ state.sheetErr = e.message; })
+    .then(function(){ if (!busy) renderCounter(); });
+}
+setInterval(function(){ if (document.visibilityState === "visible") liveSync(); }, 15000);
 
 /* ---------- Google Sheet ---------- */
 var shBusy = false;
@@ -10367,24 +10387,54 @@ window.addEventListener("online", function(){ syncEntries(); });
 setInterval(syncEntries, 60000);
 
 function handleTicket(t, how){
+  if (!sheetOn()) return decide(t, how, false);
+  showResult("warn", "CHECKING…", t.name, "Checking with Google Sheet", [], false);
+  if (qty(t) === 1){
+    var e = mkEntry(t, 1, how);
+    return withTimeout(api("checkin", { entry: e }), 8000).then(function(j){
+      mergeServer(j.entries);
+      if (j.admitted){ beep(true); showResult("ok", "ADMIT 1", t.name, timeLine(t) + "\nTicket " + t.id, [{ label: "Next scan", fn: closeResult }]); autoTimer = setTimeout(closeResult, 3000); }
+      else decide(t, how, true);
+    }, function(err){ state.sheetErr = err.message; decide(t, how, false); });
+  }
+  withTimeout(syncEntries().then(function(){ return api("sync", { date: state.list.date }); }), 8000)
+    .then(function(j){ mergeServer(j.entries); decide(t, how, true); }, function(err){ state.sheetErr = err.message; decide(t, how, false); });
+}
+function timeLine(t){ return (t.event ? t.event + (t.time ? " · " : "") : "") + (t.time ? "Reporting time " + fmtTime(t.time) : ""); }
+function confirmLive(t, n, how){
+  showResult("warn", "SAVING…", t.name, "", [], false);
+  var e = mkEntry(t, n, how);
+  withTimeout(api("checkin", { entry: e }), 8000).then(function(j){
+    mergeServer(j.entries);
+    if (!j.admitted){ beep(false); return showResult("bad", j.remaining ? "ONLY " + j.remaining + " LEFT" : "ALREADY USED", t.name, "Another gate just admitted people on this ticket. " + (j.remaining ? "Scan again to admit up to " + j.remaining + "." : "Everyone on this ticket has entered."), [{ label: "Next scan", fn: closeResult }]); }
+    entered_ok(t, n);
+  }, function(err){ state.sheetErr = err.message; admit(t, n, how); entered_ok(t, n, true); });
+}
+function entered_ok(t, n, offline){
+  var left = remaining(t);
+  showResult("ok", n + " ENTERED", t.name, (left ? left + " more can enter later with the same QR." : "Everyone on this ticket has entered.") + (offline ? "\n(Saved on this phone; will send when online.)" : ""), [{ label: "Next scan", fn: closeResult }]);
+  autoTimer = setTimeout(closeResult, 2500);
+}
+function decide(t, how, live){
   var q = qty(t), rem = remaining(t), prev = state.entries[t.id] || [];
-  var prevTxt = prev.map(function(e){ return e.n + " entered at " + clock(e.at); }).join("\n");
+  var prevTxt = prev.map(function(e){ return e.n + " entered at " + clock(e.at) + (e.gate && e.gate !== state.device ? " (" + e.gate + ")" : ""); }).join("\n");
+  var offNote = sheetOn() && !live ? "\n⚠ Offline: checked on this phone only." : "";
   if (rem <= 0){
     beep(false);
-    return showResult("bad", "ALREADY USED", t.name, (q > 1 ? "All " + q + " persons already entered.\n" : "") + prevTxt + "\nTicket " + t.id, [{ label: "Next scan", fn: closeResult }]);
+    return showResult("bad", "ALREADY USED", t.name, (q > 1 ? "All " + q + " persons already entered.\n" : "") + prevTxt + "\nTicket " + t.id + offNote, [{ label: "Next scan", fn: closeResult }]);
   }
   beep(true);
-  var timeTxt = (t.event ? t.event + (t.time ? " · " : "") : "") + (t.time ? "Reporting time " + fmtTime(t.time) : "");
+  var timeTxt = timeLine(t);
   if (q === 1){
     admit(t, 1, how);
-    showResult("ok", "ADMIT 1", t.name, timeTxt + "\nTicket " + t.id, [{ label: "Next scan", fn: closeResult }]);
+    showResult("ok", "ADMIT 1", t.name, timeTxt + "\nTicket " + t.id + offNote, [{ label: "Next scan", fn: closeResult }]);
     autoTimer = setTimeout(closeResult, 3000);
     return;
   }
   askTicket = t; askMax = rem; setAsk(rem);
-  var info = (rem < q ? (q - rem) + " of " + q + " already entered (" + prevTxt.replace(/\n/g, "; ") + ").\n" + rem + " still to come." : "Ticket for " + q + " persons.") + (timeTxt ? "\n" + timeTxt : "");
+  var info = (rem < q ? (q - rem) + " of " + q + " already entered (" + prevTxt.replace(/\n/g, "; ") + ").\n" + rem + " still to come." : "Ticket for " + q + " persons.") + (timeTxt ? "\n" + timeTxt : "") + offNote;
   showResult("ok", "ADMIT UP TO " + rem, t.name, info, [
-    { label: "Confirm entry", fn: function(){ admit(askTicket, askN, how); var left = remaining(askTicket); showResult("ok", askN + " ENTERED", askTicket.name, left ? left + " more can enter later with the same QR." : "Everyone on this ticket has entered.", [{ label: "Next scan", fn: closeResult }]); autoTimer = setTimeout(closeResult, 2500); } },
+    { label: "Confirm entry", fn: function(){ if (live) return confirmLive(askTicket, askN, how); admit(askTicket, askN, how); entered_ok(askTicket, askN, sheetOn()); } },
     { label: "Cancel", ghost: true, fn: closeResult }
   ], true);
 }
@@ -10468,7 +10518,7 @@ function applyList(d){
       state.list = { date: d.date, venue: d.venue, tickets: d.tickets }; state.entries = {};
       setNote("Loaded " + fmtDate(d.date) + " with " + d.tickets.length + " tickets." + (d.date !== todayStr() ? " Note: this list is not for today." : ""), d.date !== todayStr() ? "bad" : "ok");
     }
-    persist(); renderCounter(); showMain();
+    persist(); renderCounter(); showMain(); liveSync();
 }
 $("btnLoadSheet").onclick = function(){
   var b = this; b.disabled = true; setNote("Loading today's list from Google Sheet…", "");
@@ -10477,14 +10527,15 @@ $("btnLoadSheet").onclick = function(){
     applyList({ kind: "asc-ticket-list", date: j.date, venue: (state.list && state.list.venue) || "Ankuran Science Centre", tickets: j.tickets });
   }, function(e){ setNote(e.message, "bad"); }).then(function(){ b.disabled = false; });
 };
-$("shUrl").value = (state.sheet && state.sheet.url) || ""; $("shPin").value = (state.sheet && state.sheet.pin) || "";
+$("shUrl").value = (state.sheet && state.sheet.url) || ""; $("shPin").value = (state.sheet && state.sheet.pin) || ""; $("shGate").value = state.device;
 function shNote(t, c){ $("shNote").textContent = t; $("shNote").className = "note " + (c || ""); }
 $("btnShConnect").onclick = function(){
   var sh = { url: $("shUrl").value.trim(), pin: $("shPin").value.trim() };
   if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(sh.url)) return shNote("Paste the web app link that starts with https://script.google.com/macros/s/", "bad");
   if (!sh.pin) return shNote("Enter the PIN.", "bad");
   shNote("Connecting…");
-  api("ping", {}, sh).then(function(){ state.sheet = sh; state.sheetErr = ""; persist(); shNote("Connected. New entries will be sent to the Google Sheet.", "ok"); renderCounter(); syncEntries(); },
+  var g = $("shGate").value.trim(); if (g) state.device = g;
+  api("ping", {}, sh).then(function(){ state.sheet = sh; state.sheetErr = ""; persist(); shNote("Connected as \"" + state.device + "\". Every scan is now checked against all gates.", "ok"); renderCounter(); liveSync(); },
     function(e){ shNote(e.message, "bad"); });
 };
 $("btnShSend").onclick = function(){
@@ -10552,7 +10603,8 @@ function showMain(){
 }
 
 window.__scanner = { handleCode: handleCode, state: function(){ return state; } }; // for testing
-renderCounter(); showMain(); syncEntries();
+renderCounter(); showMain(); liveSync();
+window.addEventListener("online", function(){ liveSync(); });
 })();
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) { navigator.serviceWorker.register("sw.js").catch(function(){}); }
 </script>
