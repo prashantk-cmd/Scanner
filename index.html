@@ -132,8 +132,21 @@ input[type=search]{width:100%;padding:11px 12px;border-radius:9px;border:1px sol
     <div class="section">
       <h3>Ticket list</h3>
       <p id="listInfo">No list loaded.</p>
-      <button class="btn block" id="btnLoad2">Load a ticket list file</button>
+      <button class="btn block" id="btnLoadSheet" style="display:none;margin-bottom:8px">Load today's list from Google Sheet</button>
+      <button class="btn block ghost" id="btnLoad2">Load a ticket list file</button>
       <div class="note" id="loadNote"></div>
+    </div>
+    <div class="section">
+      <h3>Google Sheet</h3>
+      <p id="sheetInfo">Not connected. Entries stay on this phone only.</p>
+      <input type="search" id="shUrl" placeholder="Web app link (…/exec)" autocomplete="off">
+      <input type="search" id="shPin" placeholder="PIN" autocomplete="off" style="-webkit-text-security:disc">
+      <div style="display:flex;gap:8px">
+        <button class="btn ghost" id="btnShConnect" style="flex:1">Connect</button>
+        <button class="btn ghost" id="btnShSend" style="flex:1">Send now</button>
+      </div>
+      <button class="btn ghost block" id="btnShOff" style="margin-top:8px">Disconnect</button>
+      <div class="note" id="shNote"></div>
     </div>
     <div class="section">
       <h3>End of day</h3>
@@ -10259,6 +10272,8 @@ var $ = function(id){ return document.getElementById(id); };
 function load(){ try{ return JSON.parse(localStorage.getItem(KEY)) || {}; }catch(e){ return {}; } }
 var state = load();
 state.entries = state.entries || {}; // id -> [{n, at, how}]
+state.pending = state.pending || []; // entries waiting to be sent to the Google Sheet
+state.device = state.device || ("Phone-" + Math.random().toString(36).slice(2, 6).toUpperCase());
 if (state.sound === undefined) state.sound = true;
 function persist(){ try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){} }
 
@@ -10283,6 +10298,8 @@ function renderCounter(){
   $("hTitle").textContent = state.list ? (state.list.venue || "Ticket Scanner") + " · " + fmtDate(state.list.date) : "Ticket Scanner";
   $("listInfo").textContent = state.list ? ("Loaded: " + fmtDate(state.list.date) + ", " + ts.length + " tickets, " + tot + " persons.") : "No list loaded.";
   $("btnSound").textContent = "Sound: " + (state.sound ? "on" : "off");
+  if (sheetOn() && ts.length) $("cSub").textContent += state.pending.length ? " · ☁ " + state.pending.length + " to send" : " · ☁ sent";
+  renderSheet();
 }
 
 /* ---------- feedback ---------- */
@@ -10313,9 +10330,41 @@ $("rMinus").onclick = function(){ setAsk(askN - 1); };
 $("rPlus").onclick = function(){ setAsk(askN + 1); };
 
 function admit(t, n, how){
-  (state.entries[t.id] = state.entries[t.id] || []).push({ n: n, at: new Date().toISOString(), how: how });
-  persist(); renderCounter();
+  var at = new Date().toISOString();
+  (state.entries[t.id] = state.entries[t.id] || []).push({ n: n, at: at, how: how });
+  state.pending.push({ uid: state.device + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), date: state.list.date, id: t.id, name: t.name, n: n, qty: qty(t), at: at, how: how, device: state.device });
+  persist(); renderCounter(); setTimeout(syncEntries, 50);
 }
+
+/* ---------- Google Sheet ---------- */
+var shBusy = false;
+function sheetOn(){ return !!(state.sheet && state.sheet.url && state.sheet.pin); }
+function api(action, data, sheet){
+  sheet = sheet || state.sheet;
+  return fetch(sheet.url, { method: "POST", body: JSON.stringify(Object.assign({ action: action, pin: sheet.pin }, data || {})) })
+    .catch(function(){ throw new Error("No internet, or the Google Sheet link is wrong."); })
+    .then(function(r){ return r.text(); })
+    .then(function(txt){ var j; try { j = JSON.parse(txt); } catch(e){ throw new Error("Unexpected reply from Google. Check the link."); } if (!j.ok) throw new Error(j.error || "Google Sheet refused."); return j; });
+}
+function renderSheet(){
+  $("btnLoadSheet").style.display = sheetOn() ? "" : "none";
+  var w = state.pending.length;
+  $("sheetInfo").textContent = !sheetOn() ? "Not connected. Entries stay on this phone only." :
+    (w ? w + " entr" + (w > 1 ? "ies" : "y") + " waiting to be sent (sent automatically when online)." : "Connected. All entries sent to the Google Sheet.") + (state.lastSent ? " Last sent " + clock(state.lastSent) + "." : "");
+}
+function syncEntries(){
+  if (!sheetOn() || shBusy || !state.pending.length) return Promise.resolve();
+  shBusy = true;
+  var batch = state.pending.slice(0, 200);
+  return api("entries", { entries: batch }).then(function(){
+    var sent = {}; batch.forEach(function(e){ sent[e.uid] = 1; });
+    state.pending = state.pending.filter(function(e){ return !sent[e.uid]; });
+    state.lastSent = new Date().toISOString(); state.sheetErr = ""; persist();
+  }, function(e){ state.sheetErr = e.message; })
+  .then(function(){ shBusy = false; renderCounter(); if (state.pending.length && !state.sheetErr) syncEntries(); });
+}
+window.addEventListener("online", function(){ syncEntries(); });
+setInterval(syncEntries, 60000);
 
 function handleTicket(t, how){
   var q = qty(t), rem = remaining(t), prev = state.entries[t.id] || [];
@@ -10405,8 +10454,9 @@ function openListPicker(){ $("listIn").click(); }
 $("btnLoad1").onclick = openListPicker; $("btnLoad2").onclick = openListPicker;
 $("listIn").onchange = function(){
   var f = this.files[0]; this.value = ""; if (!f) return;
-  f.text().then(function(txt){
-    var d = JSON.parse(txt);
+  f.text().then(function(txt){ applyList(JSON.parse(txt)); }).catch(function(){ setNote("That file is not a ticket list from the Ticket Maker.", "bad"); });
+};
+function applyList(d){
     if (d.kind !== "asc-ticket-list" || !Array.isArray(d.tickets)) throw new Error("bad");
     if (state.list && state.list.date === d.date){
       // same day: keep existing entries, add any new tickets
@@ -10419,8 +10469,30 @@ $("listIn").onchange = function(){
       setNote("Loaded " + fmtDate(d.date) + " with " + d.tickets.length + " tickets." + (d.date !== todayStr() ? " Note: this list is not for today." : ""), d.date !== todayStr() ? "bad" : "ok");
     }
     persist(); renderCounter(); showMain();
-  }).catch(function(){ setNote("That file is not a ticket list from the Ticket Maker.", "bad"); });
+}
+$("btnLoadSheet").onclick = function(){
+  var b = this; b.disabled = true; setNote("Loading today's list from Google Sheet…", "");
+  api("daylist", { date: todayStr() }).then(function(j){
+    if (!j.tickets.length){ setNote("The Google Sheet has no tickets for " + fmtDate(todayStr()) + ".", "bad"); return; }
+    applyList({ kind: "asc-ticket-list", date: j.date, venue: (state.list && state.list.venue) || "Ankuran Science Centre", tickets: j.tickets });
+  }, function(e){ setNote(e.message, "bad"); }).then(function(){ b.disabled = false; });
 };
+$("shUrl").value = (state.sheet && state.sheet.url) || ""; $("shPin").value = (state.sheet && state.sheet.pin) || "";
+function shNote(t, c){ $("shNote").textContent = t; $("shNote").className = "note " + (c || ""); }
+$("btnShConnect").onclick = function(){
+  var sh = { url: $("shUrl").value.trim(), pin: $("shPin").value.trim() };
+  if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(sh.url)) return shNote("Paste the web app link that starts with https://script.google.com/macros/s/", "bad");
+  if (!sh.pin) return shNote("Enter the PIN.", "bad");
+  shNote("Connecting…");
+  api("ping", {}, sh).then(function(){ state.sheet = sh; state.sheetErr = ""; persist(); shNote("Connected. New entries will be sent to the Google Sheet.", "ok"); renderCounter(); syncEntries(); },
+    function(e){ shNote(e.message, "bad"); });
+};
+$("btnShSend").onclick = function(){
+  if (!sheetOn()) return shNote("Connect first.", "bad");
+  if (!state.pending.length) return shNote("Nothing waiting. All entries are already in the Sheet.", "ok");
+  shNote("Sending…"); syncEntries().then(function(){ shNote(state.sheetErr ? state.sheetErr : "All entries sent.", state.sheetErr ? "bad" : "ok"); });
+};
+$("btnShOff").onclick = function(){ state.sheet = null; persist(); renderCounter(); shNote("Disconnected." + (state.pending.length ? " " + state.pending.length + " unsent entries are kept and will send if you connect again." : ""), "ok"); };
 function setNote(t, c){ $("loadNote").textContent = t; $("loadNote").className = "note " + c; }
 
 /* ---------- people sheet ---------- */
@@ -10480,7 +10552,7 @@ function showMain(){
 }
 
 window.__scanner = { handleCode: handleCode, state: function(){ return state; } }; // for testing
-renderCounter(); showMain();
+renderCounter(); showMain(); syncEntries();
 })();
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) { navigator.serviceWorker.register("sw.js").catch(function(){}); }
 </script>
